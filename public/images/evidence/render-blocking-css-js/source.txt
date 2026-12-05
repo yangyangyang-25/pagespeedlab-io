@@ -1,0 +1,1 @@
+grep -c '<script' dist/index.html && grep -c 'rel="stylesheet"' dist/index.html

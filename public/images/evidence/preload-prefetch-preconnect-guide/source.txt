@@ -1,0 +1,1 @@
+grep -rho 'rel="pre[^"]*"' dist --include=*.html | sort | uniq -c

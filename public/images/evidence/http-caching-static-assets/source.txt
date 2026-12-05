@@ -1,0 +1,1 @@
+grep -rho 'cache-control: [^"]*' dist 2>/dev/null | sort | uniq -c | head
