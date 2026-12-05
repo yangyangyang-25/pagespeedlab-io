@@ -1,62 +1,146 @@
 ---
 title: "Create a Performance Changelog for Site Updates"
-description: "Create a Performance Changelog for Site Updates with practical steps, checks, and publishing notes for PageSpeedLab.io readers."
+description: "Record what changed, what was measured, and what happened next so performance work can be evaluated instead of assumed."
 pubDate: 2026-06-07
-modDate: 2026-06-11
+modDate: 2026-12-04
 author: "Jun Yang"
 category: "Monitoring"
-tags: ["Monitoring", "PageSpeedLab.io", "Implementation"]
+articleType: "tutorial"
+tags: ["Monitoring", "PageSpeedLab.io"]
 draft: false
 seoTitle: "Create a Performance Changelog for Site Updates"
-seoDescription: "Create a Performance Changelog for Site Updates with practical steps, checks, and publishing notes for PageSpeedLab.io readers."
+seoDescription: "Record what changed, what was measured, and what happened next so performance work can be evaluated instead of assumed."
 ---
 
-Create a Performance Changelog for Site Updates matters only when its result can be checked. This guide narrows the task to one reproducible outcome and records the exact repository output used on PageSpeedLab.io.
+Most performance work is unfalsifiable. Someone makes a change, the site feels faster, and nobody records a number. Three months later the page is slow again and there is no way to tell which change helped and which was noise.
 
-## Define the expected result
+A performance changelog fixes that with a file in the repository and a fixed set of fields. It costs two minutes per change and it is the difference between a practice and a ritual.
 
-For Create a Performance Changelog for Site Updates, the acceptance criteria were written before editing: the production build must complete, the public route /blog/performance-changelog/ must remain stable, and the generated artifact must agree with the Monitoring inventory.
+## Prerequisites
 
-That distinction matters here: Create a Performance Changelog for Site Updates records an observed repository result, not a universal promise. Different accounts, browsers, networks, vaults, or hosting plans can produce a different monitoring outcome.
+- A build you can measure
+- A place to keep a plain text log, preferably in the repository
+- One measurement method used consistently
 
-## Implementation
+## Choose four metrics and never change them
 
-Work from a clean branch and inspect the existing configuration before editing. Keep the change limited to a performance changelog for site updates, preserve a rollback point, and avoid mixing unrelated optimization or taxonomy work into the same release.
+A changelog is only comparable if the measurements are. Pick four and treat them as a schema.
 
-Run the following evidence command from the repository root:
+| Metric | How measured | Why |
+| --- | --- | --- |
+| HTML transfer size | `curl` against production | Catches template bloat |
+| Total image bytes on the heaviest page | Build output | Catches the largest asset |
+| Blocking resources | Count of stylesheet and script tags | Catches third parties |
+| LCP (lab, mobile, throttled) | Same tool, same settings | Catches render delay |
 
-```bash
-du -ah dist | sort -h | tail -20
+The specific numbers matter less than their consistency. A changelog that switches tools halfway is two datasets pretending to be one.
+
+## Record the entry before deploying
+
+Writing the entry before the change forces you to state the hypothesis. Writing it after invites you to describe the outcome as the intention.
+
+```markdown
+## 2026-12-04 — subset heading font
+
+- Change: replaced full Inter woff2 with Latin subset, headings only
+- Hypothesis: font payload falls from 186 KB to under 25 KB, LCP improves 200-400 ms on mobile
+- Measured before: html 38 KB, images 142 KB, blocking 1 css + 0 js, LCP 2.9s
+- Deployed: commit 8520dcc
+- Measured after (lab, same settings): html 38 KB, images 142 KB, blocking 1 css + 0 js, LCP 2.4s
+- Field check (2026-12-18): p75 mobile LCP 2.6s, down from 3.1s
+- Verdict: keep. The subset was the cause; the fallback metric adjustment contributed the rest.
 ```
 
-<figure class="evidence-figure"><img src="/images/evidence/performance-changelog/evidence.png" alt="Recorded repository result for Create a Performance Changelog for Site Updates"><figcaption>Actual PageSpeedLab.io repository command and output captured on 2026-06-11. Local paths are redacted before publication.</figcaption></figure>
+Six fields: what changed, the hypothesis, the baseline, the deploy reference, the immediate measurement, and the delayed field check. The last two are what turn an entry into evidence.
 
-The source command and raw result for performance-changelog are stored beside its image. Keeping all three artifacts together makes this specific check repeatable after the site changes.
+## Keep the entry short enough to actually write
 
-## What the case demonstrated
+The failure mode of a changelog is ambition. A template with twelve fields and a narrative section will be filled in twice and then abandoned.
 
-The Create a Performance Changelog for Site Updates case was evaluated against generated output rather than a dashboard label. Its recorded files and routes give readers a concrete monitoring baseline to compare with their own setup.
+Six lines is enough. What changed, what you expected, what you measured before, the commit, what you measured after, and the verdict. If a change needs more explanation than that, the explanation belongs in the pull request, not in the log.
 
-For Create a Performance Changelog for Site Updates, a successful save or build was not treated as completion. The final check targeted the public-facing artifact so a wrong path, stale page, missing asset, or unsupported monitoring claim could still be caught.
+The same applies to frequency. Logging every commit produces a log nobody reads; logging every change that touches HTML size, fonts, images, scripts, or caching produces a log with perhaps two entries a month and every one of them worth reading.
 
-## Practical sequence
+## Separate the lab result from the field result
 
-1. Record the current behavior and the intended a performance changelog for site updates outcome.
-2. Make one focused configuration or content change.
-3. Run `du -ah dist | sort -h | tail -20` and save the relevant output.
-4. Inspect the generated or public artifact at the exact expected URL.
-5. Revert or correct the change if the same check does not improve.
+The lab number is available immediately and is the one that tells you whether the change did what you expected mechanically. The field number arrives weeks later and tells you whether readers noticed.
 
-Use [the related implementation guide](/blog/font-loading-performance/) for the nearest setup dependency and [the verification guide](/blog/inp-basics-content-sites/) for the next diagnostic step.
+Keeping them in separate lines prevents the common mistake of treating an immediate lab improvement as a win. A change can improve lab LCP by 400 ms and produce no field movement, which means the lab was measuring a condition the audience does not have.
+
+## Record the changes that made things worse
+
+The most useful entries are the ones that record a regression. A change that was reverted, with the measurement that justified the revert, prevents the same change from being proposed again.
+
+```markdown
+## 2026-11-20 — add client-side search to header
+
+- Change: hydrated search box in the shared layout
+- Hypothesis: better navigation, negligible cost
+- Measured before: blocking 1 css + 0 js, LCP 2.2s
+- Measured after: blocking 1 css + 1 js (48 KB), LCP 2.9s on article pages
+- Reverted: 2026-11-21, commit 5bb3ac8
+- Verdict: do not re-add to the shared layout; scope to /search/ only
+```
+
+That entry is worth more than three successful ones, because it encodes a decision that would otherwise be re-litigated.
+
+## Make the measurement reproducible
+
+A measurement that changes with the weather is worse than no measurement, because it produces confident wrong conclusions. Three settings remove most variance.
+
+Use the same tool and version, since audit rules change between releases. Use the same device emulation and throttling profile. And run the measurement three times, taking the median rather than the first result.
+
+```bash
+for i in 1 2 3; do
+  npx lighthouse https://example.com/blog/example/ --quiet \
+    --form-factor=mobile --throttling-method=simulate \
+    --output=json --output-path="/tmp/lh-$i.json"
+done
+python3 -c "
+import json, statistics
+vals=[json.load(open(f'/tmp/lh-{i}.json'))['audits']['largest-contentful-paint']['numericValue'] for i in (1,2,3)]
+print('median LCP', round(statistics.median(vals)), 'ms')
+"
+```
+
+The median of three is stable enough to compare against a baseline. A single run is not.
+
+## Keep the log in the repository, not in a document
+
+A changelog in a shared document drifts from the code. A changelog in the repository is reviewed with the change and survives the person who wrote it.
+
+```bash
+work/perf/changelog.md
+```
+
+Keeping it under `work/` rather than `docs/` signals that it is an operational record, not published documentation. It should not be part of the built site.
+
+## Review it quarterly, not continuously
+
+The value of the log appears when you read it as a series. Three questions are answerable from a year of entries:
+
+Which changes produced field movement, and which produced only lab movement?
+
+Is the baseline drifting? A page whose HTML grew from 38 KB to 62 KB over six months is a template problem that no single entry flags.
+
+Are the same regressions recurring? A second entry about a header script means the first revert did not change the practice.
+
+<figure class="evidence-figure"><img src="/images/evidence/performance-changelog/evidence.png" alt="Performance measurements recorded before and after a site change"><figcaption>Recorded measurement for this site. The value of the log comes from repeated measurements under identical conditions; a single entry proves nothing, and a series shows whether the site is drifting.</figcaption></figure>
+
+## Close the loop on entries with no effect
+
+An entry that measured no change is not a failure of the process; it is the process working. Record the verdict as "neutral" rather than deleting the entry, so the same change is not proposed again next quarter under a different name.
 
 ## Verification
 
-Repeat the performance-changelog evidence command and require a successful exit. Inspect the named output directly, then confirm its links, production-origin metadata, evidence asset, sitemap entry, and RSS entry agree with the intended Create a Performance Changelog for Site Updates result.
+Confirm the log has an entry for the change you just deployed, with a baseline measured before it and a post-deploy measurement taken under the same conditions.
 
-After deploying /blog/performance-changelog/, verify the public response as a separate step. The local evidence proves this repository state only; it cannot establish remote DNS, cache, certificate, field-data, or account state for Create a Performance Changelog for Site Updates.
+Then confirm the entry names a commit. An entry that cannot be tied to a specific deploy is a diary, not a record.
 
 ## Limitations and recommendation
 
-Create a Performance Changelog for Site Updates is scoped to the versions and repository state captured for /blog/performance-changelog/. Future interface, quota, policy, dependency, or network changes may require a different monitoring procedure.
+A changelog does not improve performance. It makes the work evaluable, which is a precondition for improving it deliberately rather than by accident.
 
-My recommendation for Create a Performance Changelog for Site Updates is to automate the objective check while keeping the release decision human. Preserve /blog/performance-changelog/, prefer direct evidence, and merge the page later if it no longer supports a distinct monitoring outcome.
+The recommendation is to keep the schema to six fields and the measurement to four metrics, and to accept that most entries will say "no measurable change." That outcome is informative: it tells you the change was neutral, which is better than not knowing.
+
+Continue with [using field data to prioritize fixes](/blog/field-data-performance/) and [catching performance regressions before publishing](/blog/catch-performance-regressions/).

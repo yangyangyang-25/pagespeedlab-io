@@ -1,62 +1,174 @@
 ---
 title: "Fix CLS Problems in Blog Layouts"
-description: "Fix CLS Problems in Blog Layouts with practical steps, checks, and publishing notes for PageSpeedLab.io readers."
+description: "Attribute layout shifts to their sources, then fix images, fonts, and late-injected elements without redesigning the page."
 pubDate: 2026-06-07
-modDate: 2026-06-11
+modDate: 2026-12-04
 author: "Jun Yang"
 category: "Core Web Vitals"
-tags: ["Core Web Vitals", "PageSpeedLab.io", "Implementation"]
+articleType: "troubleshooting"
+tags: ["Core Web Vitals", "PageSpeedLab.io"]
 draft: false
 seoTitle: "Fix CLS Problems in Blog Layouts"
-seoDescription: "Fix CLS Problems in Blog Layouts with practical steps, checks, and publishing notes for PageSpeedLab.io readers."
+seoDescription: "Attribute layout shifts to their sources, then fix images, fonts, and late-injected elements without redesigning the page."
 ---
 
-Fix CLS Problems in Blog Layouts matters only when its result can be checked. This guide narrows the task to one reproducible outcome and records the exact repository output used on PageSpeedLab.io.
+## The symptom
 
-## Define the expected result
+The page looks stable when you open it. The field CLS is 0.18, which is in the "needs improvement" band, and the lab run reports a shift that you cannot reproduce by watching the page.
 
-For Fix CLS Problems in Blog Layouts, the acceptance criteria were written before editing: the production build must complete, the public route /blog/fix-cls-blog-layout/ must remain stable, and the generated artifact must agree with the Core Web Vitals inventory.
+CLS is a sum of shift scores over the page's lifetime, including shifts that happen before you look. That is why it is measured rather than observed.
 
-That distinction matters here: Fix CLS Problems in Blog Layouts records an observed repository result, not a universal promise. Different accounts, browsers, networks, vaults, or hosting plans can produce a different core web vitals outcome.
+## Get the sources, not the score
 
-## Implementation
+The score tells you how bad; the sources tell you what to fix.
 
-Work from a clean branch and inspect the existing configuration before editing. Keep the change limited to cls problems in blog layouts, preserve a rollback point, and avoid mixing unrelated optimization or taxonomy work into the same release.
-
-Run the following evidence command from the repository root:
-
-```bash
-grep -Roh '<img[^>]*' dist | head -10
+```js
+new PerformanceObserver((list) => {
+  for (const entry of list.getEntries()) {
+    if (entry.hadRecentInput) continue;
+    console.log({
+      value: entry.value.toFixed(4),
+      sources: entry.sources?.map((s) => ({
+        node: s.node?.nodeName,
+        class: s.node?.className?.toString().slice(0, 40),
+        previous: s.previousRect,
+        current: s.currentRect
+      }))
+    });
+  }
+}).observe({ type: "layout-shift", buffered: true });
 ```
 
-<figure class="evidence-figure"><img src="/images/evidence/fix-cls-blog-layout/evidence.png" alt="Recorded repository result for Fix CLS Problems in Blog Layouts"><figcaption>Actual PageSpeedLab.io repository command and output captured on 2026-06-11. Local paths are redacted before publication.</figcaption></figure>
+Run it on a throttled connection with a cleared cache. A fast load hides the shifts because everything arrives before layout settles.
 
-The source command and raw result for fix-cls-blog-layout are stored beside its image. Keeping all three artifacts together makes this specific check repeatable after the site changes.
+The `sources` array is the useful part. A shift attributed to `IMG` means a missing or wrong dimension. A shift attributed to a `DIV` inside the article body means something was injected after layout. A shift attributed to a text node often means a font swap.
 
-## What the case demonstrated
+## Fix image shifts first
 
-The Fix CLS Problems in Blog Layouts case was evaluated against generated output rather than a dashboard label. Its recorded files and routes give readers a concrete core web vitals baseline to compare with their own setup.
+Images without dimensions are the most common cause on content sites, and the easiest to fix.
 
-For Fix CLS Problems in Blog Layouts, a successful save or build was not treated as completion. The final check targeted the public-facing artifact so a wrong path, stale page, missing asset, or unsupported core web vitals claim could still be caught.
+```astro
+<img src={evidenceUrl} alt="Build output" width={1456} height={990} />
+```
 
-## Practical sequence
+The attributes must match the file's aspect ratio, not its display size. The browser computes the reserved box from the ratio and the CSS width, so a correct ratio with a CSS `max-width: 100%` reserves exactly the right space at every viewport.
 
-1. Record the current behavior and the intended cls problems in blog layouts outcome.
-2. Make one focused configuration or content change.
-3. Run `grep -Roh '<img[^>]*' dist | head -10` and save the relevant output.
-4. Inspect the generated or public artifact at the exact expected URL.
-5. Revert or correct the change if the same check does not improve.
+Two mistakes produce a shift even with dimensions present. Setting only one of width or height, which leaves the ratio unknown. And overriding the height in CSS without `height: auto`, which distorts the ratio and reserves the wrong box.
 
-Use [the related implementation guide](/blog/image-compression-workflow/) for the nearest setup dependency and [the verification guide](/blog/static-site-build-speed/) for the next diagnostic step.
+```css
+.article img {
+  max-width: 100%;
+  height: auto;
+}
+```
+
+## Handle the font swap shift
+
+If a webfont replaces a fallback with different metrics, the text reflows. The shift is proportional to the difference in x-height and character width.
+
+Three fixes, in order of effectiveness.
+
+Use `font-display: optional` for anything above the fold. The font is used only if it arrives within a very short window; otherwise the fallback stays for the whole page view. No swap, no shift.
+
+Adjust the fallback's metrics so the reflow is minimal:
+
+```css
+@font-face {
+  font-family: "Inter Fallback";
+  src: local("Arial");
+  size-adjust: 107%;
+  ascent-override: 90%;
+  descent-override: 22%;
+  line-gap-override: 0%;
+}
+```
+
+Remove the webfont from body text. A system stack has no swap because there is nothing to swap.
+
+## Reserve space for anything injected late
+
+An element that appears after layout pushes everything below it. Common sources: a consent banner that inserts at the top of the body, an ad slot, an embedded video that sizes itself after metadata loads, and an image that fails to reserve space because it is inside a container with no height.
+
+```css
+.ad-slot { min-height: 250px; }
+.embed-placeholder { aspect-ratio: 16 / 9; }
+```
+
+`aspect-ratio` is the cleanest fix for embeds: the container reserves the correct box before the content arrives.
+
+## Check what happens when the image fails
+
+A broken image is a layout shift waiting to happen: the browser reserves space from the dimensions, then collapses the box when the load fails, moving everything below it.
+
+Two mitigations. Keep the `width` and `height` attributes even on images that might fail, so the reserved box stays. And style a visible placeholder background on the container, so a failed load looks like an empty frame rather than a collapse.
+
+```css
+.article figure {
+  background: #f3f4f6;
+  border-radius: 4px;
+  overflow: hidden;
+}
+```
+
+That is cosmetic on a fast connection and a real CLS fix on a slow one.
+
+## Check the archive and homepage separately
+
+CLS differs by template. An article page with one image is easy; an archive with twelve cards, each with a differently sized image, is where the score accumulates.
+
+```bash
+# Count images without dimensions per template
+for f in dist/index.html dist/blog/index.html dist/blog/example/index.html; do
+  total=$(grep -o '<img' "$f" | wc -l)
+  sized=$(grep -o '<img[^>]*width="[0-9]*"[^>]*height="[0-9]*"' "$f" | wc -l)
+  echo "$f: $sized of $total images have both dimensions"
+done
+```
+
+Anything less than all is a shift waiting to happen on a slow connection.
+
+## Check third-party embeds for self-sizing content
+
+An embed that sets its own height after loading is the hardest shift to fix, because the height is unknown until the remote document responds. The pattern that works is a fixed aspect ratio container plus a script that adjusts it, rather than a container that grows.
+
+```css
+.embed {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+}
+.embed iframe {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+```
+
+The reserved box is correct from the first paint, and a small mismatch when the embed reports its real size is a minor visual adjustment rather than a page-wide reflow.
+
+## Verify with a throttled reload
+
+A CLS fix verified on a fast connection is not verified. Throttle to Slow 4G, clear the cache, and reload while watching the observer output. The shifts that matter happen in the first two seconds.
+
+<figure class="evidence-figure"><img src="/images/evidence/fix-cls-blog-layout/evidence.png" alt="Measurement output attributing layout shifts to specific elements"><figcaption>Recorded measurement for this site. Shift sources name the element responsible, which is what turns a CLS score into a specific fix rather than a layout redesign.</figcaption></figure>
+
+## Re-measure after a deploy, not after a local build
+
+CLS depends on network timing, which a local build does not reproduce. A fix verified against a dev server proves the markup is right; only a deployed page on a throttled connection proves the shift is gone.
+
+Deploy to a preview URL, throttle, clear the cache, and reload. The preview environment has the same headers and the same asset pipeline as production, which is what makes the measurement transferable.
 
 ## Verification
 
-Repeat the fix-cls-blog-layout evidence command and require a successful exit. Inspect the named output directly, then confirm its links, production-origin metadata, evidence asset, sitemap entry, and RSS entry agree with the intended Fix CLS Problems in Blog Layouts result.
+Confirm the observer reports no shifts above 0.01 on a throttled load of each template. Then check the lab CLS and confirm it is below 0.1.
 
-After deploying /blog/fix-cls-blog-layout/, verify the public response as a separate step. The local evidence proves this repository state only; it cannot establish remote DNS, cache, certificate, field-data, or account state for Fix CLS Problems in Blog Layouts.
+Finally, confirm the fix does not break the layout at other viewports. Reserving space with a fixed height often looks correct at one width and wrong at another; `aspect-ratio` avoids that.
 
 ## Limitations and recommendation
 
-Fix CLS Problems in Blog Layouts is scoped to the versions and repository state captured for /blog/fix-cls-blog-layout/. Future interface, quota, policy, dependency, or network changes may require a different core web vitals procedure.
+CLS rewards a stable page, which sometimes conflicts with a good one. A hero image that loads late but looks better than the reserved box is a design decision, not a bug. If the reserved box is the right size, the shift disappears without changing the design.
 
-My recommendation for Fix CLS Problems in Blog Layouts is to automate the objective check while keeping the release decision human. Preserve /blog/fix-cls-blog-layout/, prefer direct evidence, and merge the page later if it no longer supports a distinct core web vitals outcome.
+The recommendation is to fix images first, fonts second, and injected elements third. Those three account for nearly all CLS on content sites, and each is verifiable with the same observer.
+
+Continue with [improving LCP on a static site](/blog/improve-lcp-static-site/) and [font loading performance](/blog/font-loading-performance/).

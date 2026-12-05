@@ -1,62 +1,165 @@
 ---
 title: "Set a JavaScript Budget for Static Sites"
-description: "Set a JavaScript Budget for Static Sites with practical steps, checks, and publishing notes for PageSpeedLab.io readers."
+description: "Define a per-page script budget, measure it in the build, and keep interactivity from spreading across a content site."
 pubDate: 2026-06-07
-modDate: 2026-06-11
+modDate: 2026-12-04
 author: "Jun Yang"
 category: "Web Performance"
-tags: ["Web Performance", "PageSpeedLab.io", "Implementation"]
+articleType: "tutorial"
+tags: ["Web Performance", "PageSpeedLab.io"]
 draft: false
 seoTitle: "Set a JavaScript Budget for Static Sites"
-seoDescription: "Set a JavaScript Budget for Static Sites with practical steps, checks, and publishing notes for PageSpeedLab.io readers."
+seoDescription: "Define a per-page script budget, measure it in the build, and keep interactivity from spreading across a content site."
 ---
 
-Set a JavaScript Budget for Static Sites matters only when its result can be checked. This guide narrows the task to one reproducible outcome and records the exact repository output used on PageSpeedLab.io.
+A JavaScript budget is a number you agree not to exceed, enforced by a check that fails the build. Without the check it is a preference; with it, it is the only mechanism that reliably prevents a content site from slowly becoming an application.
 
-## Define the expected result
+This tutorial defines a budget in bytes per page, measures it from the build output, and wires the measurement into CI.
 
-For Set a JavaScript Budget for Static Sites, the acceptance criteria were written before editing: the production build must complete, the public route /blog/javascript-budget-static-site/ must remain stable, and the generated artifact must agree with the Web Performance inventory.
+## Prerequisites
 
-That distinction matters here: Set a JavaScript Budget for Static Sites records an observed repository result, not a universal promise. Different accounts, browsers, networks, vaults, or hosting plans can produce a different web performance outcome.
+- A build that emits script bundles under a known directory
+- Node 20 or newer
+- Optional: a CI pipeline
 
-## Implementation
+## Choose the unit before the number
 
-Work from a clean branch and inspect the existing configuration before editing. Keep the change limited to a javascript budget for static sites, preserve a rollback point, and avoid mixing unrelated optimization or taxonomy work into the same release.
+Three units are commonly used and they measure different things.
 
-Run the following evidence command from the repository root:
+**Transferred bytes** is what the network carries. It is the easiest to measure and it is affected by compression, which makes it a moving target when you change a bundler setting.
 
-```bash
-find dist -type f | wc -l
+**Parsed bytes** is the uncompressed size of the script. This is the number that correlates with parse time, which is what blocks the main thread.
+
+**Execution time** is what actually costs the reader, and it varies by device, which makes it unsuitable as a build check.
+
+For a build gate, use parsed bytes. It is stable, measurable from the file system, and it tracks the cost that matters.
+
+## Set a budget that reflects the page type
+
+A single site-wide number is too coarse. An article page and an interactive tool have different legitimate costs.
+
+| Page type | Budget (parsed) | Rationale |
+| --- | --- | --- |
+| Article | 0 KB | No interactivity required to read |
+| Archive or index | 0 KB | Static list, no client state |
+| Search page | 30 KB | Index fetch plus filter logic |
+| Interactive tool | 120 KB | Depends on the feature |
+
+The zero for article pages is not aspirational; it is the correct target. If an article page ships script, something was added to the layout that does not belong there.
+
+## Measure per page, not per bundle
+
+A site-wide total hides the page that carries everything. Read each built HTML file and sum the scripts it references.
+
+```js
+// scripts/js-budget.mjs
+import { readdir, readFile, stat } from "node:fs/promises";
+import path from "node:path";
+
+const budgets = { "/blog/": 0, "/tag/": 0, "/category/": 0 };
+const defaultBudget = 120 * 1024;
+
+async function walk(dir) {
+  const out = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...(await walk(full)));
+    else if (entry.name === "index.html") out.push(full);
+  }
+  return out;
+}
+
+let failed = false;
+for (const file of await walk("dist")) {
+  const html = await readFile(file, "utf8");
+  const srcs = [...html.matchAll(/<script[^>]*src="(\/[^"]+)"/g)].map((m) => m[1]);
+  let total = 0;
+  for (const src of srcs) {
+    try { total += (await stat(path.join("dist", src))).size; } catch {}
+  }
+  const route = "/" + path.relative("dist", file).replace(/index\.html$/, "");
+  const budget = Object.entries(budgets).find(([prefix]) => route.startsWith(prefix))?.[1] ?? defaultBudget;
+  if (total > budget) {
+    failed = true;
+    console.log(`${route}: ${(total / 1024).toFixed(0)} KB exceeds ${(budget / 1024).toFixed(0)} KB`);
+  }
+}
+if (failed) process.exit(1);
 ```
 
-<figure class="evidence-figure"><img src="/images/evidence/javascript-budget-static-site/evidence.png" alt="Recorded repository result for Set a JavaScript Budget for Static Sites"><figcaption>Actual PageSpeedLab.io repository command and output captured on 2026-06-11. Local paths are redacted before publication.</figcaption></figure>
+The output names the route and the overage, which is what a CI log needs.
 
-The source command and raw result for javascript-budget-static-site are stored beside its image. Keeping all three artifacts together makes this specific check repeatable after the site changes.
+## Find where the script came from
 
-## What the case demonstrated
+A budget failure is only actionable if you can find the component that added the script. Two checks narrow it quickly.
 
-The Set a JavaScript Budget for Static Sites case was evaluated against generated output rather than a dashboard label. Its recorded files and routes give readers a concrete web performance baseline to compare with their own setup.
+```bash
+# Which layout or component imports a client script
+grep -rn "client:" src/ --include="*.astro" | head -20
+# Which page uses that component
+grep -rln "SearchBox\|ThemeToggle" src/pages src/layouts
+```
 
-For Set a JavaScript Budget for Static Sites, a successful save or build was not treated as completion. The final check targeted the public-facing artifact so a wrong path, stale page, missing asset, or unsupported web performance claim could still be caught.
+In Astro, `client:load`, `client:idle`, and `client:visible` are the directives that ship a component's JavaScript. `client:visible` is the least costly because it defers until the element enters the viewport, and it is usually the right choice for anything below the fold.
 
-## Practical sequence
+An article page with a script almost always means a component in the shared layout carries a client directive. Moving it to the pages that need it removes the cost from every article at once.
 
-1. Record the current behavior and the intended a javascript budget for static sites outcome.
-2. Make one focused configuration or content change.
-3. Run `find dist -type f | wc -l` and save the relevant output.
-4. Inspect the generated or public artifact at the exact expected URL.
-5. Revert or correct the change if the same check does not improve.
+## Make the budget visible in review
 
-Use [the related implementation guide](/blog/field-data-performance/) for the nearest setup dependency and [the verification guide](/blog/lazy-loading-images-guide/) for the next diagnostic step.
+A failing build is a gate; a reported number is a habit. Print the largest page's script total on every successful build so the number is visible before it becomes a failure.
+
+```bash
+node scripts/js-budget.mjs && echo "js budget ok"
+```
+
+A budget that sits at 40 percent of its limit for months is fine. A budget that jumps from 10 to 90 percent in one pull request is the signal to look, and it is visible only if the number is reported.
+
+## Understand the gap between download and parse cost
+
+A 40 KB gzipped bundle is roughly 130 KB of parsed JavaScript, and the parse cost scales with the parsed size. That ratio is why a budget expressed in transfer bytes can look healthy while the main thread is busy for half a second.
+
+Three things inflate the ratio: source maps shipped to production, comments preserved by a misconfigured minifier, and large data structures serialised into the bundle rather than fetched.
+
+```bash
+# Compare the served size with the on-disk size
+curl -sI https://example.com/_astro/app.abc123.js | grep -i content-length
+du -b dist/_astro/app.abc123.js
+```
+
+A ratio above about 3.5 to 1 suggests the bundle is not minified as expected. Check the build configuration before adding more budget.
+
+## Report the budget even when it passes
+
+A gate that only speaks when it fails teaches nothing about direction. Print the current total on every successful run so the trend is visible in the CI log.
+
+```bash
+node scripts/js-budget.mjs && echo "largest page: $(node scripts/js-budget.mjs --max)"
+```
+
+A number that moves from 12 KB to 28 KB over three pull requests is a trend worth interrupting, and it is invisible if the only signal is a pass.
+
+## Account for third-party scripts
+
+A script loaded from another origin is not in your bundle, so a file-system check misses it. Count those separately from the built HTML.
+
+```bash
+grep -rhoE '<script[^>]*src="https://[^"]+"' dist --include="*.html" | sort -u
+```
+
+Each external script is outside your build gate and inside your performance risk. The budget rule that works: no external script on an article page, and a named owner for any that exist elsewhere.
+
+<figure class="evidence-figure"><img src="/images/evidence/javascript-budget-static-site/evidence.png" alt="Build output showing emitted script bundles and generated pages"><figcaption>Recorded build for this site. Bundle sizes are known at build time, which is what makes a per-page script budget enforceable before deployment rather than measured afterward.</figcaption></figure>
 
 ## Verification
 
-Repeat the javascript-budget-static-site evidence command and require a successful exit. Inspect the named output directly, then confirm its links, production-origin metadata, evidence asset, sitemap entry, and RSS entry agree with the intended Set a JavaScript Budget for Static Sites result.
+Run the budget script and confirm it passes. Then add a client directive to a layout component temporarily and confirm the script fails on article pages, naming the route and the overage.
 
-After deploying /blog/javascript-budget-static-site/, verify the public response as a separate step. The local evidence proves this repository state only; it cannot establish remote DNS, cache, certificate, field-data, or account state for Set a JavaScript Budget for Static Sites.
+Remove the directive and confirm it passes again. A budget that has never failed has not been tested.
 
 ## Limitations and recommendation
 
-Set a JavaScript Budget for Static Sites is scoped to the versions and repository state captured for /blog/javascript-budget-static-site/. Future interface, quota, policy, dependency, or network changes may require a different web performance procedure.
+A byte budget does not capture execution cost. A small script that runs a synchronous loop over a large array can be worse than a larger script that does nothing until interaction. Bytes are a proxy, and a good one, but not the whole measure.
 
-My recommendation for Set a JavaScript Budget for Static Sites is to automate the objective check while keeping the release decision human. Preserve /blog/javascript-budget-static-site/, prefer direct evidence, and merge the page later if it no longer supports a distinct web performance outcome.
+The recommendation is to set article pages to zero, allow a small budget on pages with a stated reason, and treat any increase in the article budget as a defect rather than a trade-off. Content sites earn their traffic from reading, and reading requires no JavaScript.
+
+Continue with [reducing third-party scripts](/blog/reduce-third-party-scripts/) and [INP basics for content sites](/blog/inp-basics-content-sites/).

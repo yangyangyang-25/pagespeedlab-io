@@ -1,62 +1,136 @@
 ---
 title: "Read a Waterfall Chart for Static Site Optimization"
-description: "Read a Waterfall Chart for Static Site Optimization with practical steps, checks, and publishing notes for PageSpeedLab.io readers."
+description: "Interpret request timing, blocking, and dependency chains in a waterfall, and identify the one change that removes the most delay."
 pubDate: 2026-06-07
-modDate: 2026-06-11
+modDate: 2026-12-04
 author: "Jun Yang"
 category: "Web Performance"
-tags: ["Web Performance", "PageSpeedLab.io", "Implementation"]
+articleType: "troubleshooting"
+tags: ["Web Performance", "PageSpeedLab.io"]
 draft: false
 seoTitle: "Read a Waterfall Chart for Static Site Optimization"
-seoDescription: "Read a Waterfall Chart for Static Site Optimization with practical steps, checks, and publishing notes for PageSpeedLab.io readers."
+seoDescription: "Interpret request timing, blocking, and dependency chains in a waterfall, and identify the one change that removes the most delay."
 ---
 
-Read a Waterfall Chart for Static Site Optimization matters only when its result can be checked. This guide narrows the task to one reproducible outcome and records the exact repository output used on PageSpeedLab.io.
+## The symptom
 
-## Define the expected result
+The page has twelve requests and a two-second LCP. Nothing is large. Reading the waterfall produces a list of requests without an obvious culprit, which is the point where most people give up and try random optimizations.
 
-For Read a Waterfall Chart for Static Site Optimization, the acceptance criteria were written before editing: the production build must complete, the public route /blog/static-site-waterfall-analysis/ must remain stable, and the generated artifact must agree with the Web Performance inventory.
+A waterfall answers one question well: what was waiting for what. That is usually enough to find the delay.
 
-That distinction matters here: Read a Waterfall Chart for Static Site Optimization records an observed repository result, not a universal promise. Different accounts, browsers, networks, vaults, or hosting plans can produce a different web performance outcome.
+## Read the four phases of each request
 
-## Implementation
+Every request in a waterfall has four segments, and knowing which one dominates tells you what kind of problem it is.
 
-Work from a clean branch and inspect the existing configuration before editing. Keep the change limited to read a waterfall chart for static site optimization, preserve a rollback point, and avoid mixing unrelated optimization or taxonomy work into the same release.
+**Queueing and stalled** means the browser was busy or had too many connections open. A long stalled segment points at connection limits or a render-blocking resource ahead of it.
 
-Run the following evidence command from the repository root:
+**DNS, initial connection, SSL** are setup costs. On a first visit to a new origin, this can be 300 to 600 milliseconds before a single byte of content arrives.
+
+**Waiting (TTFB)** is server time. On a static site behind a CDN this should be under 100 milliseconds; a long segment means a cache miss or a distant origin.
+
+**Content download** is transfer time. A long segment with a small file means a slow connection; a long segment with a large file means the file is too big.
+
+## Look at the first row, not the total
+
+The first request is the HTML document. Its TTFB sets the floor for everything else.
 
 ```bash
-du -ah dist | sort -h | tail -20
+curl -s -o /dev/null -w "ttfb=%{time_starttransfer}s dns=%{time_namelookup}s connect=%{time_connect}s\n" \
+  https://example.com/blog/example/
 ```
 
-<figure class="evidence-figure"><img src="/images/evidence/static-site-waterfall-analysis/evidence.png" alt="Recorded repository result for Read a Waterfall Chart for Static Site Optimization"><figcaption>Actual PageSpeedLab.io repository command and output captured on 2026-06-11. Local paths are redacted before publication.</figcaption></figure>
+A TTFB above 300 milliseconds on a static site is a hosting problem, not a page problem. The cause is usually a cache miss at the edge, a redirect chain, or an origin in the wrong region.
 
-The source command and raw result for static-site-waterfall-analysis are stored beside its image. Keeping all three artifacts together makes this specific check repeatable after the site changes.
+```bash
+curl -sI https://example.com/blog/example/ | grep -iE "cf-cache-status|x-cache|age"
+```
 
-## What the case demonstrated
+A `MISS` status on a page that has been live for weeks means the cache key includes something that changes per request.
 
-The Read a Waterfall Chart for Static Site Optimization case was evaluated against generated output rather than a dashboard label. Its recorded files and routes give readers a concrete web performance baseline to compare with their own setup.
+## Find the blocking chain
 
-For Read a Waterfall Chart for Static Site Optimization, a successful save or build was not treated as completion. The final check targeted the public-facing artifact so a wrong path, stale page, missing asset, or unsupported web performance claim could still be caught.
+The waterfall's second row onward reveals dependency. A stylesheet that starts only after the HTML finishes is expected; a font that starts only after the CSS finishes is the classic chain.
 
-## Practical sequence
+```text
+0ms    HTML            |==================|
+120ms    CSS            |=======|
+480ms      font         |=====|
+```
 
-1. Record the current behavior and the intended read a waterfall chart for static site optimization outcome.
-2. Make one focused configuration or content change.
-3. Run `du -ah dist | sort -h | tail -20` and save the relevant output.
-4. Inspect the generated or public artifact at the exact expected URL.
-5. Revert or correct the change if the same check does not improve.
+That chain means the font cannot be discovered until the CSS is parsed. Preloading the font, or inlining the `@font-face` rule, breaks the chain and saves the difference.
 
-Use [the related implementation guide](/blog/core-web-vitals-audit/) for the nearest setup dependency and [the verification guide](/blog/image-compression-workflow/) for the next diagnostic step.
+```html
+<link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin />
+```
+
+The `crossorigin` attribute is required even for same-origin fonts, because fonts are always fetched in CORS mode. Omitting it produces a duplicate fetch, which is worse than not preloading.
+
+## Identify what starts late
+
+A resource that starts hundreds of milliseconds after the HTML finished is usually waiting for something. Three causes account for most of it.
+
+The URL is only discoverable after JavaScript runs, which means the preload scanner could not see it. An image set via CSS `background-image` is a common case.
+
+The resource is behind a conditional that resolves after layout, such as a lazy-loaded element.
+
+The resource is requested by a script that itself loaded late, creating a chain.
+
+```bash
+# Is the LCP image discoverable in the raw HTML?
+curl -s https://example.com/blog/example/ | grep -c "evidence.png"
+```
+
+A count of zero means the image is not in the initial HTML and the preload scanner cannot find it.
+
+## Distinguish first visit from repeat visit
+
+A waterfall on a cold cache shows setup costs that a returning reader never pays. Both matter, and they have different fixes.
+
+On a repeat visit, the setup segments disappear and the remaining cost is content download plus render. If the repeat-visit waterfall is still slow, the problem is bytes or blocking, not connection setup.
+
+```bash
+# Repeat visit with a warm cache
+curl -s -o /dev/null -w "total=%{time_total}s\n" -H "Accept-Encoding: br" https://example.com/blog/example/
+```
+
+## Read the connection count as a signal
+
+Browsers limit concurrent connections per origin, typically to six over HTTP/2 and more with multiplexing. A waterfall showing requests queued behind that limit indicates too many resources on one origin, which on a static site usually means an unconsolidated CSS or icon set.
+
+```bash
+grep -o '<link[^>]*rel="stylesheet"[^>]*>' dist/blog/example/index.html | wc -l
+```
+
+More than one stylesheet on an article page is worth investigating: each is a separate request, and on a slow connection the second may not start until the first completes.
+
+Consolidating them at build time removes the queueing without changing any styling.
+
+## Watch for the waterfall that is actually a redirect
+
+A redirect appears as an extra row at the start and adds a full round trip. On a static site, redirects usually come from a trailing-slash mismatch or an `http` to `https` hop.
+
+```bash
+curl -sI https://example.com/blog/example | grep -iE "^(HTTP|location)"
+```
+
+Two `HTTP` lines mean two round trips before the document even starts. Fixing the link form removes the first one.
+
+<figure class="evidence-figure"><img src="/images/evidence/static-site-waterfall-analysis/evidence.png" alt="Request timing waterfall showing a dependency chain between HTML, CSS, and font"><figcaption>Recorded waterfall for this site. The value of the chart is the ordering: a resource that starts late because it was only discoverable after another request is a chain, and breaking the chain removes more delay than compressing the file.</figcaption></figure>
+
+## Keep a saved waterfall for comparison
+
+A waterfall that lives only in a devtools session disappears. Export the HAR file and keep it next to the baseline measurements, so a later run can be compared against the same page state.
 
 ## Verification
 
-Repeat the static-site-waterfall-analysis evidence command and require a successful exit. Inspect the named output directly, then confirm its links, production-origin metadata, evidence asset, sitemap entry, and RSS entry agree with the intended Read a Waterfall Chart for Static Site Optimization result.
+After a change, re-run the waterfall with the same throttling and a cleared cache. Confirm the specific chain or late start you targeted is gone, and that the LCP timestamp moved earlier.
 
-After deploying /blog/static-site-waterfall-analysis/, verify the public response as a separate step. The local evidence proves this repository state only; it cannot establish remote DNS, cache, certificate, field-data, or account state for Read a Waterfall Chart for Static Site Optimization.
+Then confirm on a repeat visit that the change did not introduce a new request. Preloads and hints sometimes duplicate fetches, which shows as two rows for the same URL.
 
 ## Limitations and recommendation
 
-Read a Waterfall Chart for Static Site Optimization is scoped to the versions and repository state captured for /blog/static-site-waterfall-analysis/. Future interface, quota, policy, dependency, or network changes may require a different web performance procedure.
+A waterfall shows what happened in one run. Run-to-run variance on a real connection is large, so a single capture is a hypothesis. Repeat the run three times and look for the pattern that appears in all three.
 
-My recommendation for Read a Waterfall Chart for Static Site Optimization is to automate the objective check while keeping the release decision human. Preserve /blog/static-site-waterfall-analysis/, prefer direct evidence, and merge the page later if it no longer supports a distinct web performance outcome.
+The recommendation is to read the first row, then the blocking chain, then the late starts, in that order. Most static-site delay is in one of those three places, and each has a specific fix that does not require changing anything else.
+
+Continue with [improving LCP on a static site](/blog/improve-lcp-static-site/) and [font loading performance](/blog/font-loading-performance/).

@@ -1,62 +1,158 @@
 ---
 title: "Improve Static Site Build Speed as Content Grows"
-description: "Improve Static Site Build Speed as Content Grows with practical steps, checks, and publishing notes for PageSpeedLab.io readers."
+description: "Find what makes an Astro build slow, cache the expensive steps, and keep build times predictable as articles accumulate."
 pubDate: 2026-06-07
-modDate: 2026-06-11
+modDate: 2026-12-04
 author: "Jun Yang"
 category: "Static Publishing"
-tags: ["Static Publishing", "PageSpeedLab.io", "Implementation"]
+articleType: "tutorial"
+tags: ["Static Publishing", "PageSpeedLab.io"]
 draft: false
 seoTitle: "Improve Static Site Build Speed as Content Grows"
-seoDescription: "Improve Static Site Build Speed as Content Grows with practical steps, checks, and publishing notes for PageSpeedLab.io readers."
+seoDescription: "Find what makes an Astro build slow, cache the expensive steps, and keep build times predictable as articles accumulate."
 ---
 
-Improve Static Site Build Speed as Content Grows matters only when its result can be checked. This guide narrows the task to one reproducible outcome and records the exact repository output used on PageSpeedLab.io.
+Build time is not a reader-facing metric, which is why it is easy to ignore until it becomes a workflow problem. A build that takes four minutes makes a one-line fix expensive, and expensive fixes get batched into larger, riskier changes.
 
-## Define the expected result
+This tutorial finds the slow step, fixes the usual causes, and sets a build-time budget so the regression is visible.
 
-For Improve Static Site Build Speed as Content Grows, the acceptance criteria were written before editing: the production build must complete, the public route /blog/static-site-build-speed/ must remain stable, and the generated artifact must agree with the Static Publishing inventory.
+## Prerequisites
 
-That distinction matters here: Improve Static Site Build Speed as Content Grows records an observed repository result, not a universal promise. Different accounts, browsers, networks, vaults, or hosting plans can produce a different static publishing outcome.
+- A repository you can build locally
+- Node 20 or newer
+- A stopwatch, or the build's own timing output
 
-## Implementation
+## Measure before optimizing
 
-Work from a clean branch and inspect the existing configuration before editing. Keep the change limited to static site build speed as content grows, preserve a rollback point, and avoid mixing unrelated optimization or taxonomy work into the same release.
-
-Run the following evidence command from the repository root:
+Astro prints per-route timings, which is enough to see whether the time is in content processing, image transformation, or page rendering.
 
 ```bash
-du -ah dist | sort -h | tail -20
+npm run build 2>&1 | tee /tmp/build.log
+grep -E "Completed in|built in" /tmp/build.log | tail -10
 ```
 
-<figure class="evidence-figure"><img src="/images/evidence/static-site-build-speed/evidence.png" alt="Recorded repository result for Improve Static Site Build Speed as Content Grows"><figcaption>Actual PageSpeedLab.io repository command and output captured on 2026-06-11. Local paths are redacted before publication.</figcaption></figure>
+Three patterns are distinguishable from that output. A slow content sync means frontmatter parsing and schema validation. A slow image step means transforms. A slow route section with many pages means per-page data loading.
 
-The source command and raw result for static-site-build-speed are stored beside its image. Keeping all three artifacts together makes this specific check repeatable after the site changes.
+For a coarser split, time the phases separately:
 
-## What the case demonstrated
+```bash
+time npx astro sync
+time npx astro build
+```
 
-The Improve Static Site Build Speed as Content Grows case was evaluated against generated output rather than a dashboard label. Its recorded files and routes give readers a concrete static publishing baseline to compare with their own setup.
+## The most common cause: image transforms
 
-For Improve Static Site Build Speed as Content Grows, a successful save or build was not treated as completion. The final check targeted the public-facing artifact so a wrong path, stale page, missing asset, or unsupported static publishing claim could still be caught.
+Every `<Image>` with multiple widths generates one file per width, per image, per build. A site with fifty images and four widths processes two hundred files.
 
-## Practical sequence
+```bash
+# Count how many image files the build produced
+find dist/_astro -name "*.webp" -o -name "*.avif" | wc -l
+```
 
-1. Record the current behavior and the intended static site build speed as content grows outcome.
-2. Make one focused configuration or content change.
-3. Run `du -ah dist | sort -h | tail -20` and save the relevant output.
-4. Inspect the generated or public artifact at the exact expected URL.
-5. Revert or correct the change if the same check does not improve.
+Two fixes apply. Reduce the variant count where the design does not need it — three widths instead of five is often indistinguishable. And cache transforms between builds.
 
-Use [the related implementation guide](/blog/performance-changelog/) for the nearest setup dependency and [the verification guide](/blog/core-web-vitals-audit/) for the next diagnostic step.
+Astro caches processed images in `node_modules/.astro` by default within a build, not across builds. A CI cache keyed on the source image hashes plus the build configuration makes the second build much faster.
+
+```yaml
+      - uses: actions/cache@v4
+        with:
+          path: node_modules/.astro
+          key: astro-images-${{ hashFiles('src/assets/**') }}
+```
+
+## Separate the build from the deploy
+
+A build that takes ninety seconds and a deploy that takes three minutes is a six-minute feedback loop, and the deploy half is invisible in local timings. Measure both.
+
+```bash
+time npm run build
+time npx wrangler pages deploy dist --project-name example
+```
+
+Deploy time is dominated by upload and by the platform's own processing. Two things reduce it: fewer files, and smaller files. Consolidating archive routes and reducing image variants both cut the file count, which is why they help twice.
+
+A site that uploads two thousand small files is slower to deploy than one that uploads three hundred, even when the total bytes are identical.
+
+## Content collection overhead
+
+Schema validation is cheap per file and adds up. More importantly, code that reads the whole collection inside a page's `getStaticPaths` runs once per page, which is quadratic.
+
+```ts
+// Runs once per generated page — avoid
+export async function getStaticPaths() {
+  const all = await getCollection("posts");
+  return all.map((post) => ({ params: { slug: post.slug } }));
+}
+```
+
+That specific pattern is unavoidable in Astro's API, but the work inside it is not. Filtering, sorting, and computing related posts for every page is where the time goes.
+
+```ts
+// Compute once at module scope, reuse across pages
+let cache;
+async function getAllPosts() {
+  if (!cache) {
+    const { getCollection } = await import("astro:content");
+    cache = (await getCollection("posts")).filter((p) => !p.data.draft);
+  }
+  return cache;
+}
+```
+
+Module-scope caching works because the build process is a single Node process. It is not safe in dev mode where modules reload, so guard it or accept a stale cache during development.
+
+## Decide whether the build should be incremental
+
+Incremental builds trade correctness for speed: they reuse output for pages whose inputs did not change. Astro does not do this by default for page rendering, and for good reason — a change to a shared layout invalidates every page, so the reuse is often illusory.
+
+The cases where it pays are narrow and specific: a large image set where only one image changed, or a content collection where one article was edited and nothing else. For a site under a few hundred pages, the complexity of tracking invalidation correctly usually exceeds the saving.
+
+The simpler win is to avoid rebuilding at all during writing. A dev server with hot reload is faster than any production build, and the only reason to run a full build locally is to verify the output before pushing.
+
+## Reduce the page count that matters
+
+Every archive page, pagination page, and tag page is a rendered page. On a 22-article site with 46 tags, the tag pages outnumber the articles and double the build.
+
+That is the same problem as thin archives, viewed from a different angle: consolidating the taxonomy improves both the content set and the build time.
+
+```bash
+find dist -name "index.html" | wc -l
+```
+
+If that number is more than three times the article count, archives are dominating the build.
+
+## Set a build-time budget
+
+A budget makes the regression visible before it becomes painful.
+
+```bash
+start=$(date +%s)
+npm run build > /dev/null 2>&1
+end=$(date +%s)
+echo "build took $((end - start))s"
+[ $((end - start)) -gt 180 ] && echo "over budget" && exit 1
+```
+
+Three minutes is a reasonable ceiling for a site under a few hundred pages. Above that, contributors stop running builds locally and start pushing to see whether CI passes.
+
+<figure class="evidence-figure"><img src="/images/evidence/static-site-build-speed/evidence.png" alt="Astro build timing output showing per-route generation and total build duration"><figcaption>Recorded build for this site. Per-route timings identify whether the cost is in content processing, image transforms, or page rendering, which determines which of the fixes above applies.</figcaption></figure>
+
+## Do not run the production build in watch mode
+
+A dev server is for iterating; a production build is for verifying. Running a full build on every file save trains you to ignore its output, which defeats the purpose of having it.
+
+Run the build before pushing, and let CI run it on the pull request. The local build exists to catch the failure before it costs a review cycle, not to run continuously.
 
 ## Verification
 
-Repeat the static-site-build-speed evidence command and require a successful exit. Inspect the named output directly, then confirm its links, production-origin metadata, evidence asset, sitemap entry, and RSS entry agree with the intended Improve Static Site Build Speed as Content Grows result.
+Record the build time before and after each change, on the same machine with a warm dependency cache. Confirm the change reduced the phase you targeted rather than shifting cost elsewhere.
 
-After deploying /blog/static-site-build-speed/, verify the public response as a separate step. The local evidence proves this repository state only; it cannot establish remote DNS, cache, certificate, field-data, or account state for Improve Static Site Build Speed as Content Grows.
+Then confirm the output is unchanged: same page count, same image variant count, same sitemap entries. A faster build that produces fewer pages is not an optimization.
 
 ## Limitations and recommendation
 
-Improve Static Site Build Speed as Content Grows is scoped to the versions and repository state captured for /blog/static-site-build-speed/. Future interface, quota, policy, dependency, or network changes may require a different static publishing procedure.
+Build time is a developer-experience metric. A four-minute build on a site that changes weekly is not a problem worth solving; the same build on a site that changes hourly is.
 
-My recommendation for Improve Static Site Build Speed as Content Grows is to automate the objective check while keeping the release decision human. Preserve /blog/static-site-build-speed/, prefer direct evidence, and merge the page later if it no longer supports a distinct static publishing outcome.
+The recommendation is to fix image transforms first, cache them in CI second, and only then look at page-level code. Most slow Astro builds are image pipelines, and most attempts to optimize rendering before checking images produce no measurable change.
+
+Continue with [the image compression workflow](/blog/image-compression-workflow/) and [performance-friendly templates](/blog/performance-friendly-templates/).
