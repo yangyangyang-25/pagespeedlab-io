@@ -1,0 +1,1 @@
+curl -s -o /dev/null -w "%{time_starttransfer}s\n" --max-time 10 https://pagespeedlab-io.pages.dev/
